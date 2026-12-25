@@ -9,6 +9,9 @@ Sends what your MPRIS players play to [femme](https://github.com/fmtracker/femme
   skips, seeks and suspend do not inflate it. A repeated track counts again.
 - Only music: browsers, video players (mpv, VLC, Celluloid, ...), video files and tracks without
   artist or title are ignored.
+- Only the first artist is sent, not the featured ones. playerctl joins artist lists with ", ",
+  so for such tracks macht reads the list itself once per track with `dbus-send`; names like
+  "Tyler, The Creator" stay whole. The same goes for the album artist.
 - Plays are written to `~/.local/state/macht/queue.jsonl` (`$XDG_STATE_HOME/macht`) before they are
   sent, and retried with growing delays (2 s, 4 s, ... up to 5 min) while femme is down. Only one
   macht runs at a time.
@@ -60,12 +63,13 @@ make
 make install PREFIX=~/.local   # or sudo make install
 ```
 
-Without Nix you need a C compiler, `make`, and `playerctl` and `curl` at runtime.
-`make PLAYERCTL=/path/to/playerctl CURL=/path/to/curl` bakes in absolute paths.
+Without Nix you need a C compiler, `make`, and `playerctl`, `curl` and `dbus-send` (from dbus)
+at runtime. `make PLAYERCTL=/path/to/playerctl CURL=/path/to/curl DBUS_SEND=/path/to/dbus-send`
+bakes in absolute paths.
 
 ## Nix
 
-The flake's package has the paths to `playerctl` and `curl` built in. Add it as an input:
+The flake's package has the paths to `playerctl`, `curl` and `dbus-send` built in. Add it as an input:
 
 ```nix
 inputs.macht.url = "github:fmtracker/macht"; # or "path:/where/you/cloned/macht"

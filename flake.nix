@@ -18,13 +18,14 @@
             "PREFIX=$(out)"
             "PLAYERCTL=${pkgs.playerctl}/bin/playerctl"
             "CURL=${pkgs.curl}/bin/curl"
+            "DBUS_SEND=${pkgs.dbus}/bin/dbus-send"
           ];
           meta.mainProgram = "macht";
         };
       });
 
       devShells = each (pkgs: {
-        default = pkgs.mkShell { packages = [ pkgs.playerctl pkgs.curl ]; };
+        default = pkgs.mkShell { packages = [ pkgs.playerctl pkgs.curl pkgs.dbus ]; };
       });
     };
 }

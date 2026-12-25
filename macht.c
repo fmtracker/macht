@@ -35,6 +35,9 @@
 #ifndef CURL
 #define CURL "curl"
 #endif
+#ifndef DBUS_SEND
+#define DBUS_SEND "dbus-send"
+#endif
 
 #define INTERVAL_MS 2000
 #define MAX_GAP_MS 30000 /* longest poll gap still counted: our own slowest cycle */
@@ -670,6 +673,64 @@ static void scrobble(struct slot *s)
 	logmsg("played: %s - %s", s->artist, s->title);
 }
 
+static char dbusout[1 << 15];
+
+/* The first string of `key` in dbus-send's dump of the Metadata dict. */
+static int first_value(const char *out, const char *key, char *dst)
+{
+	char pat[64], tmp[MAX_TEXT * 4];
+	snprintf(pat, sizeof pat, "string \"%s\"\n", key);
+	const char *p = strstr(out, pat);
+	if (!p)
+		return 0;
+	for (p += strlen(pat); *p; p++) { /* line by line, until the dict entry ends */
+		const char *end = strchr(p, '\n');
+		if (!end)
+			end = p + strlen(p);
+		while (*p == ' ')
+			p++;
+		if (*p == ')')
+			return 0;
+		const char *s = strstr(p, "string \"");
+		if (s && s < end) {
+			s += 8;
+			size_t n = end - s;
+			if (n > 0 && s[n - 1] == '"')
+				n--;
+			if (n >= sizeof tmp)
+				n = sizeof tmp - 1;
+			memcpy(tmp, s, n);
+			tmp[n] = 0;
+			clean_text(dst, tmp);
+			return dst[0] != 0;
+		}
+		if (!*end)
+			return 0;
+		p = end;
+	}
+	return 0;
+}
+
+/* playerctl joins lists with ", ", which also occurs inside one name
+ * ("Tyler, The Creator"). When it shows up, ask the player for the list
+ * itself and keep only the first artist. Once per track, not per poll. */
+static void first_artists(const char *inst, char *artist, char *album_artist)
+{
+	if (!strstr(artist, ", ") && !strstr(album_artist, ", "))
+		return;
+	char dest[512], value[MAX_TEXT + 1];
+	snprintf(dest, sizeof dest, "--dest=org.mpris.MediaPlayer2.%s", inst);
+	char *argv[] = { DBUS_SEND, "--session", "--print-reply", dest, "/org/mpris/MediaPlayer2",
+		"org.freedesktop.DBus.Properties.Get", "string:org.mpris.MediaPlayer2.Player",
+		"string:Metadata", NULL };
+	if (run(argv, NULL, 0, dbusout, sizeof dbusout, 3000, 1, 1) != 0)
+		return; /* keep what playerctl said */
+	if (first_value(dbusout, "xesam:artist", value))
+		memcpy(artist, value, sizeof value);
+	if (first_value(dbusout, "xesam:albumArtist", value))
+		memcpy(album_artist, value, sizeof value);
+}
+
 /* One player as playerctl reported it: instance, name, status, position,
  * length, artist, title, album, album artist, url. */
 static void see(char **f, int64_t now, time_t wall)
@@ -702,6 +763,7 @@ static void see(char **f, int64_t now, time_t wall)
 		debug("%s: %s - %s again", f[1], artist, title);
 	}
 	if (fresh) {
+		first_artists(f[0], artist, album_artist); /* the key stays on playerctl's text */
 		memset(s, 0, sizeof *s);
 		s->used = 1;
 		snprintf(s->inst, sizeof s->inst, "%s", f[0]);
