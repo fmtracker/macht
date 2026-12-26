@@ -1,81 +1,73 @@
-/* macht: tells femme what your mpris players are playing.
+/* macht: tells femme what your media players are playing.
  *
- * every 2 s it asks playerctl about every player. the track that is playing is
- * sent as now-playing. a track played long enough is appended to a queue file
+ * Every 2 s the platform (unix.c: playerctl and MPRIS; windows.c: the
+ * system media sessions) reports every player. The track that is playing is
+ * sent as now-playing. A track played long enough is appended to a queue file
  * and sent from there, so nothing is lost while femme is down or we restart.
  *
- * memory is fixed: no allocation after startup besides stdio's file buffer.
- * playerctl and curl run as short-lived children, so nothing heavy (glib,
- * tls) ever stays resident in this process. */
+ * Memory is fixed: no allocation after startup besides stdio's file buffer.
+ * HTTP goes through short-lived curl children, so no TLS library stays
+ * resident in this process. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <poll.h>
-#include <pwd.h>
-#include <signal.h>
-#include <spawn.h>
 #include <stdarg.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#ifndef PLAYERCTL
-#define PLAYERCTL "playerctl"
-#endif
-#ifndef CURL
-#define CURL "curl"
-#endif
-#ifndef DBUS_SEND
-#define DBUS_SEND "dbus-send"
+#include "macht.h"
+
+#ifdef _WIN32
+#define O_CLOEXEC _O_NOINHERIT
+#define FOPEN_R "rb"
+#define FOPEN_W "wb"
+#else
+#define O_BINARY 0
+#define FOPEN_R "re"
+#define FOPEN_W "we"
 #endif
 
 #define INTERVAL_MS 2000
 #define MAX_GAP_MS 30000 /* longest poll gap still counted: our own slowest cycle */
 #define MAX_PLAYERS 16
 #define MAX_MISSES 3     /* polls a player may be absent before its play is forgotten */
-#define MAX_TEXT 800     /* femme's limit for names, in bytes */
 #define BATCH 50
 #define BACKOFF_MAX_MS 300000
 
-extern char **environ;
-static volatile sig_atomic_t stop;
-static int verbose, allow_video;
+volatile sig_atomic_t stop;
+int verbose;
+static int allow_video, listing;
 static const char *allow_list = "", *deny_list = "";
 static const char *deny_default =
+	/* browsers */
 	"firefox,librewolf,waterfox,floorp,zen,chromium,chrome,google-chrome,brave,"
 	"vivaldi,opera,msedge,microsoft-edge,epiphany,falkon,qutebrowser,midori,"
-	"plasma-browser-integration,mpv,vlc,celluloid,totem,smplayer,haruna,kodi,"
-	"mplayer,dragonplayer,clapper,showtime,parole,freetube,plexmediaplayer";
+	"plasma-browser-integration,"
+	"308046b0af4a39cb," /* Firefox on Windows */
+	/* video players */
+	"mpv,vlc,celluloid,totem,smplayer,haruna,kodi,mplayer,dragonplayer,clapper,"
+	"showtime,parole,freetube,plexmediaplayer,zunevideo" /* Films & TV */;
 static const char *video_ext[] = { "mp4", "m4v", "mkv", "webm", "avi", "mov", "wmv", "flv", "mpg",
 	"mpeg", "ts", "m2ts", "ogv", "3gp", "vob", NULL };
 
-static void logmsg(const char *fmt, ...)
+void logmsg(const char *fmt, ...)
 {
 	char line[1024];
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(line, sizeof line, fmt, ap);
 	va_end(ap);
-	fprintf(stderr, "macht: %s\n", line);
+	plat_log(line);
 }
 #define debug(...) do { if (verbose) logmsg(__VA_ARGS__); } while (0)
-
-static int64_t mono_ms(void)
-{
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t); /* stands still during suspend */
-	return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
-}
 
 /* ---- text buffers ---- */
 
@@ -136,7 +128,7 @@ static void put_cfg(struct buf *b, const char *s, size_t len)
 
 /* Copies src the way femme accepts names: control characters become spaces,
  * outer space is trimmed, at most MAX_TEXT bytes, cut on a character boundary. */
-static void clean_text(char *dst, const char *src)
+void clean_text(char *dst, const char *src)
 {
 	const unsigned char *s = (const unsigned char *)src;
 	size_t n = 0;
@@ -163,138 +155,11 @@ static void clean_text(char *dst, const char *src)
 	dst[n] = 0;
 }
 
-/* ---- children ---- */
-
-/* Runs argv with `in` on stdin and up to outcap-1 bytes of its stdout in out.
- * Returns the exit status, or -1 if it did not run, timed out or was aborted. */
-static int run(char *const argv[], const char *in, size_t inlen, char *out, size_t outcap,
-	       int timeout_ms, int quiet, int abortable)
-{
-	int ip[2], op[2];
-	size_t n = 0;
-	out[0] = 0;
-	if (pipe2(ip, O_CLOEXEC))
-		return -1;
-	if (pipe2(op, O_CLOEXEC)) {
-		close(ip[0]);
-		close(ip[1]);
-		return -1;
-	}
-
-	posix_spawn_file_actions_t fa;
-	posix_spawnattr_t at;
-	sigset_t def, none;
-	posix_spawn_file_actions_init(&fa);
-	posix_spawn_file_actions_adddup2(&fa, ip[0], 0);
-	posix_spawn_file_actions_adddup2(&fa, op[1], 1);
-	if (quiet)
-		posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
-	posix_spawnattr_init(&at);
-	sigemptyset(&def);
-	sigaddset(&def, SIGPIPE); /* we ignore it; the child must not inherit that */
-	sigemptyset(&none);
-	posix_spawnattr_setsigdefault(&at, &def);
-	posix_spawnattr_setsigmask(&at, &none);
-	posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
-	pid_t pid;
-	int err = posix_spawnp(&pid, argv[0], &fa, &at, argv, environ);
-	posix_spawn_file_actions_destroy(&fa);
-	posix_spawnattr_destroy(&at);
-	close(ip[0]);
-	close(op[1]);
-	static char failing[PATH_MAX]; /* say it once, not every 2 s */
-	if (err) {
-		if (strcmp(failing, argv[0]) != 0)
-			logmsg("cannot run %s: %s", argv[0], strerror(err));
-		snprintf(failing, sizeof failing, "%s", argv[0]);
-		close(ip[1]);
-		close(op[0]);
-		return -1;
-	}
-	if (strcmp(failing, argv[0]) == 0)
-		failing[0] = 0;
-
-	int infd = ip[1], outfd = op[0], dead = 0;
-	size_t off = 0;
-	int64_t deadline = mono_ms() + timeout_ms;
-	fcntl(infd, F_SETFL, O_NONBLOCK);
-	if (inlen == 0) {
-		close(infd);
-		infd = -1;
-	}
-	while (outfd >= 0) {
-		int64_t left = deadline - mono_ms();
-		if ((abortable && stop) || left <= 0) {
-			if (left <= 0)
-				logmsg("%s took too long, killed it", argv[0]);
-			dead = 1;
-			break;
-		}
-		struct pollfd p[2] = { { outfd, POLLIN, 0 }, { infd, POLLOUT, 0 } };
-		if (poll(p, infd >= 0 ? 2 : 1, left > 1000 ? 1000 : (int)left) < 0) {
-			if (errno == EINTR)
-				continue;
-			dead = 1;
-			break;
-		}
-		if (infd >= 0 && p[1].revents) {
-			ssize_t w = write(infd, in + off, inlen - off);
-			if (w > 0)
-				off += w;
-			else if (w < 0 && errno != EAGAIN && errno != EINTR)
-				off = inlen; /* the child stopped reading */
-			if (off >= inlen) {
-				close(infd);
-				infd = -1;
-			}
-		}
-		if (p[0].revents) {
-			char sink[512];
-			int keep = n + 1 < outcap;
-			ssize_t r = read(outfd, keep ? out + n : sink, keep ? outcap - 1 - n : sizeof sink);
-			if (r > 0) {
-				if (keep)
-					n += r;
-			} else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
-				close(outfd);
-				outfd = -1;
-			}
-		}
-	}
-	if (infd >= 0)
-		close(infd);
-	if (outfd >= 0)
-		close(outfd);
-	out[n] = 0;
-
-	int status = 0;
-	if (dead)
-		kill(pid, SIGKILL);
-	for (;;) {
-		pid_t r = waitpid(pid, &status, dead ? 0 : WNOHANG);
-		if (r == pid)
-			break;
-		if (r < 0 && errno != EINTR)
-			return -1;
-		if (r == 0) {
-			if (mono_ms() >= deadline || (abortable && stop)) {
-				kill(pid, SIGKILL);
-				dead = 1;
-			} else {
-				poll(NULL, 0, 10);
-			}
-		}
-	}
-	if (dead)
-		return -1;
-	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
 /* ---- femme ---- */
 
 static char cfgmem[1 << 17];
 static struct buf cfg = { cfgmem, 0, sizeof cfgmem, 0 };
-static char femme_url[1024], token[4096];
+static char femme_url[1024], token[4096], curl_error[256];
 static int64_t retry_at;
 static int failures;
 
@@ -312,7 +177,7 @@ static void request(const char *method, const char *path, int max_time)
 	put_cfg(&cfg, token, strlen(token));
 	puts0(&cfg, "\"\n");
 	putf(&cfg, "max-time = %d\nconnect-timeout = 5\n", max_time);
-	puts0(&cfg, "silent\nshow-error\noutput = /dev/null\nwrite-out = \"%{http_code}\"\n");
+	puts0(&cfg, "silent\nshow-error\noutput = " NULL_DEVICE "\nwrite-out = \"" CURL_WRITE_OUT "\"\n");
 }
 
 static void body_begin(void) { puts0(&cfg, "header = \"Content-Type: application/json\"\ndata-binary = \""); }
@@ -325,10 +190,12 @@ static int send_request(int abortable)
 		logmsg("request too large, not sent");
 		return 400;
 	}
-	char out[16];
-	char *argv[] = { CURL, "-q", "--config", "-", NULL };
-	run(argv, cfg.p, cfg.n, out, sizeof out, 30000, 0, abortable);
-	long code = strtol(out, NULL, 10);
+	char out[256], *rest;
+	plat_curl(cfg.p, cfg.n, out, sizeof out, abortable);
+	long code = strtol(out, &rest, 10);
+	while (*rest == ' ')
+		rest++;
+	snprintf(curl_error, sizeof curl_error, "%s", rest);
 	return code >= 100 && code <= 599 ? (int)code : 0;
 }
 
@@ -352,19 +219,20 @@ static void unreachable(int code)
 		delay = BACKOFF_MAX_MS;
 	failures++;
 	retry_at = mono_ms() + delay;
-	if (code == 0)
-		logmsg("femme unreachable, retrying in %llds", (long long)delay / 1000);
+	long long s = delay / 1000;
+	if (code == 0 && curl_error[0])
+		logmsg("femme unreachable (%s), retrying in %llds", curl_error, s);
+	else if (code == 0)
+		logmsg("femme unreachable, retrying in %llds", s);
 	else if (code == 401 || code == 403)
-		logmsg("femme refused the token (HTTP %d), check FEMME_TOKEN; retrying in %llds", code,
-		       (long long)delay / 1000);
+		logmsg("femme refused the token (HTTP %d), check FEMME_TOKEN; retrying in %llds", code, s);
 	else
-		logmsg("femme answered HTTP %d, retrying in %llds", code, (long long)delay / 1000);
+		logmsg("femme answered HTTP %d, retrying in %llds", code, s);
 }
 
 /* ---- queue ---- */
 
 static char qpath[PATH_MAX], tpath[PATH_MAX], lastpath[PATH_MAX];
-static int dirfd_ = -1;
 static uint64_t last_key;     /* the latest play we queued, to spot it again after a restart */
 static long long last_start;
 static char linebuf[1 << 15];
@@ -373,7 +241,7 @@ static int one_by_one;        /* after a refused batch: plays left to send singl
 static int write_all(int fd, const char *p, size_t n)
 {
 	while (n > 0) {
-		ssize_t w = write(fd, p, n);
+		int w = write(fd, p, n > 65536 ? 65536 : (unsigned)n);
 		if (w < 0) {
 			if (errno == EINTR)
 				continue;
@@ -385,37 +253,44 @@ static int write_all(int fd, const char *p, size_t n)
 	return 0;
 }
 
+static int read_at(int fd, char *b, size_t n, long long pos)
+{
+	if (lseek(fd, pos, SEEK_SET) < 0)
+		return -1;
+	return read(fd, b, n);
+}
+
 static int enqueue(const char *line, size_t n)
 {
-	int fd = open(qpath, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+	int fd = open(qpath, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_BINARY, 0600);
 	if (fd < 0) {
 		logmsg("cannot open %s: %s", qpath, strerror(errno));
 		return -1;
 	}
 	struct stat st;
-	int bad = fstat(fd, &st) || write_all(fd, line, n) || fsync(fd);
+	int bad = fstat(fd, &st) || write_all(fd, line, n) || plat_sync(fd);
 	if (bad) {
 		logmsg("cannot write %s: %s", qpath, strerror(errno));
-		if (ftruncate(fd, st.st_size) == 0) /* no half line left behind */
-			fsync(fd);
+		if (plat_truncate(fd, st.st_size) == 0) /* no half line left behind */
+			plat_sync(fd);
 	}
 	close(fd);
 	if (!bad)
-		fsync(dirfd_);
+		plat_sync_dir();
 	return bad ? -1 : 0;
 }
 
 /* Cuts an unfinished last line, left by a crash or a full disk. */
 static void repair_queue(void)
 {
-	int fd = open(qpath, O_RDWR | O_CLOEXEC);
+	int fd = open(qpath, O_RDWR | O_CLOEXEC | O_BINARY);
 	if (fd < 0)
 		return;
 	char b[4096];
-	off_t end = lseek(fd, 0, SEEK_END), pos = end, keep = -1;
+	long long end = lseek(fd, 0, SEEK_END), pos = end, keep = -1;
 	while (pos > 0 && keep < 0) {
-		size_t k = pos > (off_t)sizeof b ? sizeof b : (size_t)pos;
-		if (pread(fd, b, k, pos - k) != (ssize_t)k)
+		size_t k = pos > (long long)sizeof b ? sizeof b : (size_t)pos;
+		if (read_at(fd, b, k, pos - k) != (int)k)
 			break;
 		for (size_t i = k; i > 0; i--)
 			if (b[i - 1] == '\n') {
@@ -428,45 +303,44 @@ static void repair_queue(void)
 	}
 	if (keep >= 0 && keep < end) {
 		logmsg("dropping an unfinished line at the end of the queue");
-		if (ftruncate(fd, keep) == 0)
-			fsync(fd);
+		if (plat_truncate(fd, keep) == 0)
+			plat_sync(fd);
 	}
 	close(fd);
 }
 
 /* Removes the first n bytes of the queue. */
-static int drop_front(off_t n)
+static int drop_front(long long n)
 {
-	int fd = open(qpath, O_RDONLY | O_CLOEXEC);
+	int fd = open(qpath, O_RDONLY | O_CLOEXEC | O_BINARY);
 	struct stat st;
 	if (fd < 0 || fstat(fd, &st)) {
 		if (fd >= 0)
 			close(fd);
 		return -1;
 	}
-	if (n >= st.st_size) {
+	if (n >= (long long)st.st_size) {
 		close(fd);
 		if (unlink(qpath) && errno != ENOENT)
 			return -1;
-		fsync(dirfd_);
+		plat_sync_dir();
 		return 0;
 	}
-	int out = open(tpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-	int bad = out < 0;
+	int out = open(tpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, 0600);
+	int bad = out < 0, r = 0;
 	char b[8192];
-	ssize_t r = 0;
-	for (off_t pos = n; !bad && (r = pread(fd, b, sizeof b, pos)) > 0; pos += r)
+	for (long long pos = n; !bad && (r = read_at(fd, b, sizeof b, pos)) > 0; pos += r)
 		bad = write_all(out, b, r);
-	bad = bad || r < 0 || fsync(out);
+	bad = bad || r < 0 || plat_sync(out);
 	close(fd);
 	if (out >= 0)
 		close(out);
-	if (bad || rename(tpath, qpath)) {
+	if (bad || plat_replace(tpath, qpath)) {
 		logmsg("cannot rewrite %s: %s", qpath, strerror(errno));
 		unlink(tpath);
 		return -1;
 	}
-	fsync(dirfd_);
+	plat_sync_dir();
 	return 0;
 }
 
@@ -476,16 +350,16 @@ static int line_ok(const char *s, size_t n) { return n >= 2 && s[0] == '{' && s[
 static void flush_queue(void)
 {
 	for (int round = 0; round < 20 && !stop && due(); round++) {
-		FILE *f = fopen(qpath, "re");
+		FILE *f = fopen(qpath, FOPEN_R);
 		if (!f)
 			return;
 		request("POST", "/v1/scrobbles", 15);
 		body_begin();
 		put_cfg(&cfg, "{\"scrobbles\":[", 14);
-		off_t consumed = 0;
+		long long consumed = 0;
 		int count = 0, skipped = 0, limit = one_by_one ? 1 : BATCH;
 		while (count < limit) {
-			off_t before = ftello(f);
+			long long before = ftello(f);
 			if (!fgets(linebuf, sizeof linebuf, f))
 				break;
 			size_t len = strlen(linebuf);
@@ -495,10 +369,10 @@ static void flush_queue(void)
 				while ((c = getc(f)) != EOF && c != '\n')
 					;
 			}
-			off_t after = ftello(f);
+			long long after = ftello(f);
 			if (whole)
 				linebuf[--len] = 0;
-			if (!whole || after - before != (off_t)len + 1 || !line_ok(linebuf, len)) {
+			if (!whole || after - before != (long long)len + 1 || !line_ok(linebuf, len)) {
 				skipped++;
 				consumed = after;
 				continue;
@@ -560,7 +434,8 @@ struct slot {
 
 static struct slot slots[MAX_PLAYERS];
 static unsigned gen_counter;
-static char pcout[1 << 16];
+static int64_t poll_now;
+static long long poll_wall;
 static char jsonmem[1 << 15];
 
 /* A player is ignored when a deny entry matches and no allow entry does.
@@ -590,7 +465,7 @@ static int is_video(const char *url)
 	for (size_t i = 0; i < n; i++)
 		if (url[i] == '.')
 			dot = url + i + 1;
-		else if (url[i] == '/')
+		else if (url[i] == '/' || url[i] == '\\')
 			dot = NULL;
 	if (!dot)
 		return 0;
@@ -610,16 +485,6 @@ static uint64_t hash(uint64_t h, const char *s)
 		h *= 1099511628211ULL;
 	} while (*s++);
 	return h;
-}
-
-/* Microseconds as playerctl prints them, in milliseconds; -1 if unknown. */
-static long long parse_us(const char *s)
-{
-	char *end;
-	double v = strtod(s, &end);
-	if (end == s || !(v >= 0 && v < 1e14))
-		return -1;
-	return (long long)(v / 1000);
 }
 
 /* femme's rule: longer than 30 s, played half of it or 4 minutes. */
@@ -665,7 +530,7 @@ static void scrobble(struct slot *s)
 	s->scrobbled = 1;
 	last_key = s->key;
 	last_start = s->start;
-	FILE *f = fopen(lastpath, "we");
+	FILE *f = fopen(lastpath, FOPEN_W);
 	if (f) {
 		fprintf(f, "%016" PRIx64 " %lld\n", last_key, last_start);
 		fclose(f);
@@ -673,101 +538,52 @@ static void scrobble(struct slot *s)
 	logmsg("played: %s - %s", s->artist, s->title);
 }
 
-static char dbusout[1 << 15];
-
-/* The first string of `key` in dbus-send's dump of the Metadata dict. */
-static int first_value(const char *out, const char *key, char *dst)
-{
-	char pat[64], tmp[MAX_TEXT * 4];
-	snprintf(pat, sizeof pat, "string \"%s\"\n", key);
-	const char *p = strstr(out, pat);
-	if (!p)
-		return 0;
-	for (p += strlen(pat); *p; p++) { /* line by line, until the dict entry ends */
-		const char *end = strchr(p, '\n');
-		if (!end)
-			end = p + strlen(p);
-		while (*p == ' ')
-			p++;
-		if (*p == ')')
-			return 0;
-		const char *s = strstr(p, "string \"");
-		if (s && s < end) {
-			s += 8;
-			size_t n = end - s;
-			if (n > 0 && s[n - 1] == '"')
-				n--;
-			if (n >= sizeof tmp)
-				n = sizeof tmp - 1;
-			memcpy(tmp, s, n);
-			tmp[n] = 0;
-			clean_text(dst, tmp);
-			return dst[0] != 0;
-		}
-		if (!*end)
-			return 0;
-		p = end;
-	}
-	return 0;
-}
-
-/* playerctl joins lists with ", ", which also occurs inside one name
- * ("Tyler, The Creator"). When it shows up, ask the player for the list
- * itself and keep only the first artist. Once per track, not per poll. */
-static void first_artists(const char *inst, char *artist, char *album_artist)
-{
-	if (!strstr(artist, ", ") && !strstr(album_artist, ", "))
-		return;
-	char dest[512], value[MAX_TEXT + 1];
-	snprintf(dest, sizeof dest, "--dest=org.mpris.MediaPlayer2.%s", inst);
-	char *argv[] = { DBUS_SEND, "--session", "--print-reply", dest, "/org/mpris/MediaPlayer2",
-		"org.freedesktop.DBus.Properties.Get", "string:org.mpris.MediaPlayer2.Player",
-		"string:Metadata", NULL };
-	if (run(argv, NULL, 0, dbusout, sizeof dbusout, 3000, 1, 1) != 0)
-		return; /* keep what playerctl said */
-	if (first_value(dbusout, "xesam:artist", value))
-		memcpy(artist, value, sizeof value);
-	if (first_value(dbusout, "xesam:albumArtist", value))
-		memcpy(album_artist, value, sizeof value);
-}
-
-/* One player as playerctl reported it: instance, name, status, position,
- * length, artist, title, album, album artist, url. */
-static void see(char **f, int64_t now, time_t wall)
+/* One player, as the platform reported it in this poll. */
+void see(const struct track *t)
 {
 	char artist[MAX_TEXT + 1], title[MAX_TEXT + 1], album[MAX_TEXT + 1], album_artist[MAX_TEXT + 1];
-	if (!player_ok(f[1]) || (!allow_video && is_video(f[9])))
+	clean_text(artist, t->artist);
+	clean_text(title, t->title);
+	clean_text(album, t->album);
+	clean_text(album_artist, t->album_artist);
+	const char *why = !player_ok(t->name)                             ? "denied"
+			  : !allow_video && (t->video || is_video(t->url)) ? "video"
+			  : !artist[0] || !title[0]                        ? "no artist or title"
+									   : NULL;
+	if (listing) {
+		if (!why)
+			plat_first_artists(t->inst, artist, album_artist);
+		printf("%-24s %-11s %s - %s%s%s%s\n", t->name, t->playing ? "playing" : "not playing",
+		       artist, title, why ? "  (ignored: " : "", why ? why : "", why ? ")" : "");
+		listing++;
 		return;
-	clean_text(artist, f[5]);
-	clean_text(title, f[6]);
-	if (!artist[0] || !title[0])
+	}
+	if (why)
 		return;
-	clean_text(album, f[7]);
-	clean_text(album_artist, f[8]);
 
 	struct slot *s = NULL, *free_slot = NULL;
 	for (int i = 0; i < MAX_PLAYERS && !s; i++)
-		if (slots[i].used && strncmp(slots[i].inst, f[0], sizeof slots[i].inst - 1) == 0)
+		if (slots[i].used && strncmp(slots[i].inst, t->inst, sizeof slots[i].inst - 1) == 0)
 			s = &slots[i];
 		else if (!slots[i].used && !free_slot)
 			free_slot = &slots[i];
 	if (!s && !(s = free_slot))
 		return;
 
-	uint64_t key = hash(hash(hash(hash(0, artist), title), album), f[9]);
-	long long pos = parse_us(f[3]), length = parse_us(f[4]);
-	int playing = strcmp(f[2], "Playing") == 0;
+	uint64_t key = hash(hash(hash(hash(0, artist), title), album), t->url);
+	long long pos = t->pos_ms, length = t->length_ms;
 	int fresh = !s->used || s->key != key;
-	if (!fresh && pos >= 0 && s->pos_ms >= 0 && pos + 5000 < s->pos_ms && pos < 10000) {
-		fresh = 1; /* back at the start: a repeat */
-		debug("%s: %s - %s again", f[1], artist, title);
+	if (!fresh && s->playing && t->playing && pos >= 0 && s->pos_ms >= 0 && pos + 5000 < s->pos_ms &&
+	    pos < 10000) {
+		fresh = 1; /* back at the start while playing: a repeat */
+		debug("%s: %s - %s again", t->name, artist, title);
 	}
 	if (fresh) {
-		first_artists(f[0], artist, album_artist); /* the key stays on playerctl's text */
+		plat_first_artists(t->inst, artist, album_artist); /* the key stays on the raw text */
 		memset(s, 0, sizeof *s);
 		s->used = 1;
-		snprintf(s->inst, sizeof s->inst, "%s", f[0]);
-		snprintf(s->name, sizeof s->name, "%s", f[1]);
+		snprintf(s->inst, sizeof s->inst, "%s", t->inst);
+		snprintf(s->name, sizeof s->name, "%s", t->name);
 		memcpy(s->artist, artist, sizeof artist);
 		memcpy(s->title, title, sizeof title);
 		memcpy(s->album, album, sizeof album);
@@ -775,57 +591,35 @@ static void see(char **f, int64_t now, time_t wall)
 		s->key = key;
 		s->length_ms = -1;
 		s->gen = ++gen_counter;
-		s->start = wall - (pos > 0 && (length <= 0 || pos <= length) ? pos / 1000 : 0);
+		s->start = poll_wall - (pos > 0 && (length <= 0 || pos <= length) ? pos / 1000 : 0);
 		if (key == last_key && llabs(s->start - last_start) <= 10)
 			s->start = last_start; /* the same play as before a restart: femme drops the duplicate */
-		debug("%s: %s - %s", f[1], artist, title);
-	} else if (s->playing && playing) {
-		int64_t gap = now - s->last_ms;
+		debug("%s: %s - %s", t->name, s->artist, s->title);
+	} else if (s->playing && t->playing) {
+		int64_t gap = poll_now - s->last_ms;
 		s->played_ms += gap < 0 ? 0 : gap > MAX_GAP_MS ? MAX_GAP_MS : gap;
 	}
 	if (length > 0)
 		s->length_ms = length;
-	if (playing && !s->playing)
-		s->since_ms = now;
-	s->playing = playing;
+	if (t->playing && !s->playing)
+		s->since_ms = poll_now;
+	s->playing = t->playing;
 	s->pos_ms = pos;
-	s->last_ms = now;
+	s->last_ms = poll_now;
 	s->seen = 1;
 	s->misses = 0;
 	if (!s->scrobbled && played_enough(s))
 		scrobble(s);
 }
 
-#define FS "\x1f"
-static char format[] = "{{playerInstance}}" FS "{{playerName}}" FS "{{status}}" FS "{{position}}" FS
-		       "{{mpris:length}}" FS "{{xesam:artist}}" FS "{{xesam:title}}" FS "{{xesam:album}}" FS
-		       "{{xesam:albumArtist}}" FS "{{xesam:url}}\x1e";
-
 static void poll_players(void)
 {
-	char *argv[] = { PLAYERCTL, "--all-players", "metadata", "--format", format, NULL };
-	int rc = run(argv, NULL, 0, pcout, sizeof pcout, 5000, 1, 1);
-	if (rc < 0)
-		return; /* no answer: keep what we know */
-	int64_t now = mono_ms();
-	time_t wall = time(NULL);
+	poll_now = mono_ms();
+	poll_wall = time(NULL);
 	for (int i = 0; i < MAX_PLAYERS; i++)
 		slots[i].seen = 0;
-	for (char *p = pcout, *end; (end = strchr(p, '\x1e')); p = end + 1) {
-		*end = 0;
-		while (*p == '\n')
-			p++;
-		char *f[10];
-		int n = 0;
-		for (char *q = p;;) {
-			f[n++] = q;
-			if (n == 10 || !(q = strchr(q, '\x1f')))
-				break;
-			*q++ = 0;
-		}
-		if (n == 10 && !strchr(f[9], '\x1f'))
-			see(f, now, wall);
-	}
+	if (plat_players() < 0)
+		return; /* no answer: keep what we know */
 	for (int i = 0; i < MAX_PLAYERS; i++)
 		if (slots[i].used && !slots[i].seen && ++slots[i].misses >= MAX_MISSES) {
 			if (!slots[i].scrobbled && played_enough(&slots[i]))
@@ -906,30 +700,28 @@ static void now_playing(void)
 	}
 }
 
+void finish(void)
+{
+	static int done;
+	if (done || !qpath[0])
+		return;
+	done = 1;
+	for (int i = 0; i < MAX_PLAYERS; i++)
+		if (slots[i].used && !slots[i].scrobbled && played_enough(&slots[i]))
+			scrobble(&slots[i]);
+	if (np_state != NP_NONE) {
+		request("DELETE", "/v1/now-playing", 5);
+		int code = send_request(0);
+		if (!success(code))
+			logmsg("could not clear now-playing (HTTP %d)", code);
+	}
+}
+
 /* ---- setup ---- */
-
-static void on_signal(int sig)
-{
-	(void)sig;
-	stop = 1;
-}
-
-static int mkdirs(char *path)
-{
-	for (char *p = path + 1; *p; p++)
-		if (*p == '/') {
-			*p = 0;
-			int bad = mkdir(path, 0700) && errno != EEXIST;
-			*p = '/';
-			if (bad)
-				return -1;
-		}
-	return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
-}
 
 static int read_token(const char *path)
 {
-	FILE *f = fopen(path, "re");
+	FILE *f = fopen(path, FOPEN_R);
 	if (!f) {
 		logmsg("cannot read %s: %s", path, strerror(errno));
 		return -1;
@@ -942,29 +734,27 @@ static int read_token(const char *path)
 
 static void usage(FILE *to)
 {
-	fputs("usage: macht [options]\n"
-	      "Sends what your MPRIS players play to femme.\n\n"
-	      "  -u, --url URL          femme's address (FEMME_URL)\n"
-	      "  -t, --token-file FILE  read the API token from FILE (FEMME_TOKEN_FILE);\n"
-	      "                         FEMME_TOKEN holds the token itself\n"
-	      "  -a, --allow LIST       players to accept even if denied (MPRIS_ALLOW)\n"
-	      "  -d, --deny LIST        more players to ignore (MPRIS_DENY)\n"
-	      "      --video            send video files too (MPRIS_VIDEO=1)\n"
-	      "  -v, --verbose          log every track and request\n"
-	      "  -h, --help\n\n"
-	      "LIST is comma separated player names, matched as case-insensitive\n"
-	      "prefixes; \"*\" is every player. Browsers and video players are denied\n"
-	      "by default.\n",
-	      to);
+	fprintf(to,
+		"usage: macht [options]\n"
+		"Sends what your media players play to femme.\n\n"
+		"  -u, --url URL          femme's address (FEMME_URL)\n"
+		"  -t, --token-file FILE  read the API token from FILE (FEMME_TOKEN_FILE);\n"
+		"                         FEMME_TOKEN holds the token itself\n"
+		"  -a, --allow LIST       players to accept even if denied (MPRIS_ALLOW)\n"
+		"  -d, --deny LIST        more players to ignore (MPRIS_DENY)\n"
+		"      --video            send video files too (MPRIS_VIDEO=1)\n"
+		"  -l, --list             show the players macht sees now, and exit\n"
+		"  -v, --verbose          log every track and request\n"
+		"  -h, --help\n\n"
+		"LIST is comma separated player names as --list shows them, matched as\n"
+		"case-insensitive prefixes; \"*\" is every player. Browsers and video\n"
+		"players are denied by default.\n");
 }
 
 int main(int argc, char **argv)
 {
-	int fd;
-	while ((fd = open("/dev/null", O_RDWR)) >= 0 && fd < 3)
-		; /* children need stdin, stdout and stderr to exist */
-	if (fd > 2)
-		close(fd);
+	if (plat_init())
+		return 1;
 
 	const char *url = getenv("FEMME_URL"), *token_file = NULL, *e;
 	if ((e = getenv("MPRIS_ALLOW")))
@@ -977,16 +767,18 @@ int main(int argc, char **argv)
 	static const struct option opts[] = {
 		{ "url", required_argument, 0, 'u' },	  { "token-file", required_argument, 0, 't' },
 		{ "allow", required_argument, 0, 'a' }, { "deny", required_argument, 0, 'd' },
-		{ "video", no_argument, 0, 'V' },	  { "verbose", no_argument, 0, 'v' },
-		{ "help", no_argument, 0, 'h' },	  { 0, 0, 0, 0 },
+		{ "video", no_argument, 0, 'V' },	  { "list", no_argument, 0, 'l' },
+		{ "verbose", no_argument, 0, 'v' },	  { "help", no_argument, 0, 'h' },
+		{ 0, 0, 0, 0 },
 	};
-	for (int c; (c = getopt_long(argc, argv, "u:t:a:d:vh", opts, NULL)) != -1;)
+	for (int c; (c = getopt_long(argc, argv, "u:t:a:d:lvh", opts, NULL)) != -1;)
 		switch (c) {
 		case 'u': url = optarg; break;
 		case 't': token_file = optarg; break;
 		case 'a': allow_list = optarg; break;
 		case 'd': deny_list = optarg; break;
 		case 'V': allow_video = 1; break;
+		case 'l': listing = 1; break;
 		case 'v': verbose = 1; break;
 		case 'h': usage(stdout); return 0;
 		default: usage(stderr); return 2;
@@ -994,6 +786,13 @@ int main(int argc, char **argv)
 	if (optind < argc) {
 		usage(stderr);
 		return 2;
+	}
+	if (listing) {
+		int rc = plat_players();
+		if (rc == 0 && listing == 1)
+			printf("no players\n");
+		fflush(stdout);
+		return rc < 0 ? 1 : 0;
 	}
 
 	if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) ||
@@ -1028,54 +827,27 @@ int main(int argc, char **argv)
 		}
 	}
 
-	char dir[PATH_MAX - 32]; /* room for the file names below */
-	const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
-	if (!home || !*home) {
-		struct passwd *pw = getpwuid(getuid());
-		home = pw ? pw->pw_dir : NULL;
-	}
-	if (state && state[0] == '/')
-		snprintf(dir, sizeof dir, "%s/macht", state);
-	else if (home)
-		snprintf(dir, sizeof dir, "%s/.local/state/macht", home);
-	else {
-		logmsg("no HOME to keep the queue in");
+	char dir[PATH_MAX - 32], lockpath[PATH_MAX]; /* room for the file names below */
+	if (plat_state_dir(dir, sizeof dir))
 		return 1;
+	snprintf(lockpath, sizeof lockpath, "%s/lock", dir);
+	switch (plat_lock(lockpath)) {
+	case 0: break;
+	case 1: logmsg("already running"); return 1;
+	default: logmsg("cannot lock %s", lockpath); return 1;
 	}
-	if (mkdirs(dir) || (dirfd_ = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
-		logmsg("cannot create %s: %s", dir, strerror(errno));
-		return 1;
-	}
-	char lockpath[PATH_MAX];
 	snprintf(qpath, sizeof qpath, "%s/queue.jsonl", dir);
 	snprintf(tpath, sizeof tpath, "%s/queue.jsonl.tmp", dir);
 	snprintf(lastpath, sizeof lastpath, "%s/last", dir);
-	snprintf(lockpath, sizeof lockpath, "%s/lock", dir);
-
-	int lock = open(lockpath, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-	if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
-		if (errno == EWOULDBLOCK)
-			logmsg("already running");
-		else
-			logmsg("cannot lock %s: %s", lockpath, strerror(errno));
-		return 1;
-	}
 	repair_queue();
-	FILE *lf = fopen(lastpath, "re");
+	FILE *lf = fopen(lastpath, FOPEN_R);
 	if (lf) {
 		if (fscanf(lf, "%" SCNx64 " %lld", &last_key, &last_start) != 2)
 			last_key = 0;
 		fclose(lf);
 	}
 
-	struct sigaction sa = { 0 };
-	sa.sa_handler = on_signal; /* no SA_RESTART: sleeps and polls wake up */
-	sigaction(SIGTERM, &sa, NULL);
-	sigaction(SIGINT, &sa, NULL);
-	sigaction(SIGHUP, &sa, NULL);
-	signal(SIGPIPE, SIG_IGN);
-
-	logmsg("watching MPRIS players for %s", femme_url);
+	logmsg("watching %s for %s", plat_players_name, femme_url);
 	while (!stop) {
 		int64_t next = mono_ms() + INTERVAL_MS;
 		poll_players();
@@ -1083,20 +855,9 @@ int main(int argc, char **argv)
 			break;
 		now_playing();
 		flush_queue();
-		struct timespec ts = { next / 1000, (next % 1000) * 1000000 };
-		while (!stop && clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR)
-			;
+		plat_sleep_until(next);
 	}
-
-	for (int i = 0; i < MAX_PLAYERS; i++)
-		if (slots[i].used && !slots[i].scrobbled && played_enough(&slots[i]))
-			scrobble(&slots[i]);
-	if (np_state != NP_NONE) {
-		request("DELETE", "/v1/now-playing", 5);
-		int code = send_request(0);
-		if (!success(code))
-			logmsg("could not clear now-playing (HTTP %d)", code);
-	}
+	finish();
 	logmsg("stopped");
 	return 0;
 }

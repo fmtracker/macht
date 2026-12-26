@@ -1,5 +1,5 @@
 {
-  description = "macht: sends what your MPRIS players play to femme";
+  description = "macht: sends what your media players play to femme";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -21,6 +21,16 @@
             "DBUS_SEND=${pkgs.dbus}/bin/dbus-send"
           ];
           meta.mainProgram = "macht";
+        };
+
+        # nix build .#windows  ->  result/bin/macht.exe
+        windows = pkgs.pkgsCross.mingw-msvcrt-x86_64.stdenv.mkDerivation {
+          pname = "macht";
+          version = "0.1.0";
+          src = ./.;
+          makeFlags = [ "WINDRES=x86_64-w64-mingw32-windres" ];
+          buildFlags = [ "macht.exe" ];
+          installPhase = "install -Dm755 macht.exe $out/bin/macht.exe";
         };
       });
 
